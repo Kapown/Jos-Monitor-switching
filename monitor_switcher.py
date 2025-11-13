@@ -2,47 +2,83 @@ import sys
 import subprocess
 import json
 import os
+import winreg
 import shutil
-
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QLabel, QPushButton,
-    QVBoxLayout, QHBoxLayout, QLineEdit, QMessageBox,
-    QComboBox, QSystemTrayIcon, QMenu
+    QVBoxLayout, QHBoxLayout, QLineEdit, QMessageBox, QCheckBox,
+    QSystemTrayIcon, QMenu
 )
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QPixmap, QIcon, QAction
+from PyQt6.QtCore import Qt, QEvent, QTimer
+from PyQt6.QtGui import QPixmap, QIcon, QPainter, QFont, QColor
 
-# 🔹 Basisdirectory (werkt zowel als .py als als PyInstaller .exe)
-BASE_DIR = os.path.dirname(
-    os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__)
-)
+# 🔹 Vind altijd de map waarin de exe of py staat
+BASE_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
 
-# 🔹 Configbestand in AppData (per gebruiker) met fallback
-appdata_base = os.getenv("APPDATA") or BASE_DIR
-APPDATA_DIR = os.path.join(appdata_base, "MonitorSwitcher")
+# 🔹 Configbestand in AppData (per gebruiker)
+APPDATA_DIR = os.path.join(os.getenv("APPDATA"), "MonitorSwitcher")
 os.makedirs(APPDATA_DIR, exist_ok=True)
 CONFIG_FILE = os.path.join(APPDATA_DIR, "monitor_config.json")
 
+# 🔹 Registry-pad voor automatisch starten
+RUN_REG_PATH = r"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+APP_RUN_NAME = "MonitorSwitcher"
 
-def resource_path(relative_path: str) -> str:
-    """
-    Zoekt bestanden, ook als ze in de exe zijn ingebakken door PyInstaller.
-    """
+# 🔹 Standaardpad naar DisplaySwitch.exe
+DISPLAY_SWITCH_PATH = r"C:\Windows\System32\DisplaySwitch.exe"
+
+
+def resource_path(relative_path):
+    """Zoekt bestanden, ook als ze in de exe zijn ingebakken door PyInstaller."""
     if hasattr(sys, '_MEIPASS'):
         return os.path.join(sys._MEIPASS, relative_path)
     return os.path.join(BASE_DIR, relative_path)
 
 
-# 🔹 Zoek DisplaySwitch.exe op het systeem
-DISPLAY_SWITCH = shutil.which("DisplaySwitch.exe") or r"C:\Windows\System32\DisplaySwitch.exe"
+def is_autostart_enabled():
+    """Controleer of de applicatie staat ingesteld om met Windows te starten."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_READ) as key:
+            value, _ = winreg.QueryValueEx(key, APP_RUN_NAME)
+            return bool(value)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return False
+
+
+def set_autostart(enabled: bool):
+    """Schakel automatisch starten met Windows in of uit via de Run registry key.
+    Bij inschakelen starten we de app met '--minimized', zodat hij direct in de tray komt.
+    """
+    exe_path = sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__)
+    try:
+        if enabled:
+            # Zorg dat de sleutel bestaat
+            try:
+                key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_SET_VALUE)
+            except FileNotFoundError:
+                key = winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH)
+            with key:
+                # Start commando: "pad\naar\exe" --minimized
+                command = f'"{exe_path}" --minimized'
+                winreg.SetValueEx(key, APP_RUN_NAME, 0, winreg.REG_SZ, command)
+        else:
+            # Verwijder de waarde als autostart uit moet
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_REG_PATH, 0, winreg.KEY_SET_VALUE) as key:
+                try:
+                    winreg.DeleteValue(key, APP_RUN_NAME)
+                except FileNotFoundError:
+                    pass
+    except OSError as e:
+        print("Kon autostart niet aanpassen:", e)
 
 
 class MonitorSwitcher(QWidget):
     def __init__(self):
         super().__init__()
-
         self.setWindowTitle("Monitor Switcher")
-        self.setFixedSize(650, 360)
+        self.setFixedSize(600, 430)
         self.setStyleSheet("""
             QWidget {
                 background-color: #202535;
@@ -52,9 +88,9 @@ class MonitorSwitcher(QWidget):
             QLineEdit {
                 background-color: #2d3347;
                 border: none;
-                border-radius: 5px;
+                border-radius: 6px;
                 color: white;
-                padding: 5px;
+                padding: 6px 8px;
             }
             QLabel {
                 font-size: 14px;
@@ -69,317 +105,371 @@ class MonitorSwitcher(QWidget):
             QPushButton:hover {
                 background-color: #5a6fff;
             }
-            QComboBox {
-                background-color: #2d3347;
-                border-radius: 5px;
-                padding: 5px;
-                color: white;
+            QCheckBox {
+                font-size: 13px;
             }
-            QMenu {
+            QCheckBox::indicator {
+                width: 16px;
+                height: 16px;
+                border-radius: 3px;
+                border: 1px solid #FFFFFF;
                 background-color: #2d3347;
-                color: white;
+            }
+            QCheckBox::indicator:hover {
+                border: 1px solid #CCCCCC;
+            }
+            QCheckBox::indicator:checked {
+                background-color: #3f4fff;
+            }
+            QWidget#MonitorCard {
+                background-color: #262b3d;
+                border-radius: 16px;
+                padding: 12px;
             }
         """)
 
-        # 🔹 Iconen laden
+        # 🔹 Config laden (namen + actieve monitor + notificatie-instelling)
+        self.names = self.load_names()
+        self.active_monitor = self.names.get("active_monitor", 0)  # 0 = onbekend, 1 of 2 = laatst gekozen monitor
+        self.show_notifications = self.names.get("show_notifications", True)
+        self.autostart_enabled = is_autostart_enabled()
+
+        # 🔹 Laad afbeeldingen via resource_path
         self.icon_off = QPixmap(resource_path("monitor_off.png"))
         self.icon_on = QPixmap(resource_path("monitor_on.png"))
 
-        if self.icon_off.isNull() or self.icon_on.isNull():
-            print("Waarschuwing: monitor_off.png of monitor_on.png niet gevonden.")
+        # Window-icoon
+        if not self.icon_on.isNull():
+            self.setWindowIcon(QIcon(self.icon_on))
 
-        # App icoon
-        self.setWindowIcon(QIcon(resource_path("monitor_on.png")))
+        # Tekstvakken
+        self.name1 = QLineEdit(self.names.get("monitor1", "Werk Monitor"))
+        self.name2 = QLineEdit(self.names.get("monitor2", "Gaming Monitor"))
 
-        # Config laden
-        self.config = self.load_config()
-        self.last_active = self.config.get("last_active")
-
-        # Beschikbare modi (label, interne waarde)
-        self.modes = [
-            ("Alleen intern (laptop)", "internal"),
-            ("Alleen extern", "external"),
-            ("Uitbreiden (extend)", "extend"),
-            ("Klonen (duplicate)", "clone"),
-        ]
-
-        # Widgets opbouwen
-        self.build_ui()
-        self.create_tray_icon()
-
-        # UI initialiseren op basis van config
-        self.apply_config_to_ui()
-
-    # region UI-opbouw
-
-    def build_ui(self):
-        # Titel
-        layout = QVBoxLayout()
-        title = QLabel("<h2>🖥️ Monitor Switcher</h2>", alignment=Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(title)
-
-        # Hoofd lay-out: links profiel 1, rechts profiel 2
-        hbox = QHBoxLayout()
-
-        # 🔹 Profiel 1
+        # Labels met icoontjes
         self.label1 = QLabel()
-        self.set_icon(self.label1, active=(self.last_active == 1))
-
-        self.name1 = QLineEdit()
-        self.mode1 = QComboBox()
-        for label, value in self.modes:
-            self.mode1.addItem(label, userData=value)
-
-        self.btn1 = QPushButton()
-        self.btn1.clicked.connect(lambda: self.switch_monitor(1))
-
-        # Events voor profiel 1
-        self.name1.textChanged.connect(self.update_buttons)
-        self.name1.editingFinished.connect(self.save_config)
-        self.mode1.currentIndexChanged.connect(self.save_config)
-
-        left = QVBoxLayout()
-        left.addWidget(self.label1, alignment=Qt.AlignmentFlag.AlignCenter)
-        left.addWidget(self.name1)
-        left.addWidget(self.mode1)
-        left.addWidget(self.btn1)
-
-        # 🔹 Profiel 2
         self.label2 = QLabel()
-        self.set_icon(self.label2, active=(self.last_active == 2))
 
-        self.name2 = QLineEdit()
-        self.mode2 = QComboBox()
-        for label, value in self.modes:
-            self.mode2.addItem(label, userData=value)
-
+        # Knoppen
+        self.btn1 = QPushButton()
         self.btn2 = QPushButton()
+        self.btn1.setToolTip("Schakel naar interne monitor")
+        self.btn2.setToolTip("Schakel naar externe monitor")
+
+        self.name1.textChanged.connect(self.update_buttons)
+        self.name2.textChanged.connect(self.update_buttons)
+        self.btn1.clicked.connect(lambda: self.switch_monitor(1))
         self.btn2.clicked.connect(lambda: self.switch_monitor(2))
 
-        # Events voor profiel 2
-        self.name2.textChanged.connect(self.update_buttons)
-        self.name2.editingFinished.connect(self.save_config)
-        self.mode2.currentIndexChanged.connect(self.save_config)
+        # 🔹 Autostart-schakelaar
+        self.autostart_checkbox = QCheckBox("Start automatisch met Windows")
+        self.autostart_checkbox.setChecked(self.autostart_enabled)
+        self.autostart_checkbox.setToolTip("Start deze app automatisch na het inloggen op Windows")
+        self.autostart_checkbox.toggled.connect(self.on_autostart_toggled)
 
-        right = QVBoxLayout()
-        right.addWidget(self.label2, alignment=Qt.AlignmentFlag.AlignCenter)
-        right.addWidget(self.name2)
-        right.addWidget(self.mode2)
-        right.addWidget(self.btn2)
+        # 🔹 Meldings-schakelaar (stille modus)
+        self.notify_checkbox = QCheckBox("Toon meldingen bij wisselen")
+        self.notify_checkbox.setChecked(self.show_notifications)
+        self.notify_checkbox.setToolTip("Schakel pop-up meldingen bij het wisselen van monitor in of uit")
+        self.notify_checkbox.toggled.connect(self.on_notify_toggled)
 
-        hbox.addLayout(left)
-        hbox.addLayout(right)
-        layout.addLayout(hbox)
+        # ---------- Layout ----------
+        main_layout = QVBoxLayout()
+        main_layout.setContentsMargins(16, 16, 16, 16)
+        main_layout.setSpacing(16)
 
-        self.setLayout(layout)
+        # Header
+        header_layout = QHBoxLayout()
+        header_icon_label = QLabel()
+        if not self.icon_on.isNull():
+            header_icon_label.setPixmap(
+                self.icon_on.scaled(32, 32, Qt.AspectRatioMode.KeepAspectRatio,
+                                    Qt.TransformationMode.SmoothTransformation)
+            )
+        title_label = QLabel("Monitor Switcher")
+        title_label.setStyleSheet("font-size: 20px; font-weight: bold;")
+        header_layout.addWidget(header_icon_label)
+        header_layout.addSpacing(8)
+        header_layout.addWidget(title_label)
+        header_layout.addStretch()
+        main_layout.addLayout(header_layout)
 
-    def create_tray_icon(self):
-        """
-        Maakt een tray-icon met contextmenu:
-        - Profiel 1 activeren
-        - Profiel 2 activeren
-        - Venster openen
-        - Afsluiten
-        """
-        self.tray_icon = QSystemTrayIcon(QIcon(resource_path("monitor_on.png")), self)
+        # Cards per monitor
+        cards_layout = QHBoxLayout()
+        cards_layout.setSpacing(16)
 
-        menu = QMenu()
+        card1 = QWidget()
+        card1.setObjectName("MonitorCard")
+        card1_layout = QVBoxLayout()
+        card1_layout.setSpacing(8)
+        card1_layout.addWidget(self.label1, alignment=Qt.AlignmentFlag.AlignCenter)
+        card1_layout.addWidget(self.name1)
+        card1_layout.addWidget(self.btn1)
+        card1.setLayout(card1_layout)
 
-        self.tray_action1 = QAction(self)
-        self.tray_action1.triggered.connect(lambda: self.switch_monitor(1))
+        card2 = QWidget()
+        card2.setObjectName("MonitorCard")
+        card2_layout = QVBoxLayout()
+        card2_layout.setSpacing(8)
+        card2_layout.addWidget(self.label2, alignment=Qt.AlignmentFlag.AlignCenter)
+        card2_layout.addWidget(self.name2)
+        card2_layout.addWidget(self.btn2)
+        card2.setLayout(card2_layout)
 
-        self.tray_action2 = QAction(self)
-        self.tray_action2.triggered.connect(lambda: self.switch_monitor(2))
+        cards_layout.addWidget(card1)
+        cards_layout.addWidget(card2)
+        main_layout.addLayout(cards_layout)
 
-        menu.addAction(self.tray_action1)
-        menu.addAction(self.tray_action2)
-        menu.addSeparator()
+        # Checkboxes
+        checks_layout = QHBoxLayout()
+        checks_layout.addWidget(self.autostart_checkbox)
+        checks_layout.addSpacing(20)
+        checks_layout.addWidget(self.notify_checkbox)
+        checks_layout.addStretch()
+        main_layout.addLayout(checks_layout)
 
-        show_action = QAction("Venster openen", self)
-        show_action.triggered.connect(self.show_window)
-        menu.addAction(show_action)
+        # Statusbalk
+        status_layout = QHBoxLayout()
+        self.status_label = QLabel()
+        self.status_settings_label = QLabel()
+        self.status_settings_label.setStyleSheet("color: #A0A4B8; font-size: 12px;")
+        status_layout.addWidget(self.status_label)
+        status_layout.addStretch()
+        status_layout.addWidget(self.status_settings_label)
+        main_layout.addLayout(status_layout)
 
-        quit_action = QAction("Afsluiten", self)
-        quit_action.triggered.connect(QApplication.instance().quit)
-        menu.addAction(quit_action)
+        self.setLayout(main_layout)
 
-        self.tray_icon.setContextMenu(menu)
-        self.tray_icon.setToolTip("Monitor Switcher")
-        self.tray_icon.show()
+        # ---------- System tray ----------
+        self.tray_icon = QSystemTrayIcon(self)
+        self.tray_menu = QMenu(self)
 
-        # Tray-actie labels initialiseren
-        self.update_tray_actions()
+        self.tray_action_monitor1 = self.tray_menu.addAction("")
+        self.tray_action_monitor2 = self.tray_menu.addAction("")
+        self.tray_menu.addSeparator()
 
-    # endregion
+        open_action = self.tray_menu.addAction("Open app")
+        close_action = self.tray_menu.addAction("Close app")
 
-    # region Config laden/opslaan
+        self.tray_action_monitor1.triggered.connect(lambda: self.switch_monitor(1))
+        self.tray_action_monitor2.triggered.connect(lambda: self.switch_monitor(2))
+        open_action.triggered.connect(self.show_from_tray)
+        close_action.triggered.connect(QApplication.instance().quit)
 
-    def load_config(self):
-        data = {}
-        if os.path.exists(CONFIG_FILE):
-            try:
-                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-            except Exception as e:
-                print("Kon config niet laden:", e)
+        self.tray_icon.setContextMenu(self.tray_menu)
+        self.tray_icon.activated.connect(self.on_tray_activated)
 
-        config = {
-            "monitor1_name": data.get("monitor1_name", "Werk Monitor"),
-            "monitor1_mode": data.get("monitor1_mode", "internal"),
-            "monitor2_name": data.get("monitor2_name", "Gaming Monitor"),
-            "monitor2_mode": data.get("monitor2_mode", "external"),
-            "last_active": data.get("last_active"),
-        }
-        return config
+        self.tray_icon.setIcon(QIcon(self.icon_off))
+        self.tray_icon.setVisible(True)
 
-    def save_config(self):
-        # last_active updaten in config-object
-        self.config["last_active"] = self.last_active
-
-        data = {
-            "monitor1_name": self.name1.text(),
-            "monitor1_mode": self.mode1.currentData(),
-            "monitor2_name": self.name2.text(),
-            "monitor2_mode": self.mode2.currentData(),
-            "last_active": self.last_active,
-        }
-        try:
-            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-        except Exception as e:
-            print("Kon config niet opslaan:", e)
-
-        self.update_tray_actions()
-
-    def apply_config_to_ui(self):
-        # Namen
-        self.name1.setText(self.config.get("monitor1_name", "Werk Monitor"))
-        self.name2.setText(self.config.get("monitor2_name", "Gaming Monitor"))
-
-        # Modus comboboxen
-        self.set_mode_combo_from_value(self.mode1, self.config.get("monitor1_mode", "internal"))
-        self.set_mode_combo_from_value(self.mode2, self.config.get("monitor2_mode", "external"))
-
-        # Knoppen bijwerken
+        # Init UI-state
         self.update_buttons()
+        self.apply_active_monitor_state()
+        self.update_status_labels()
 
-        # Iconen op basis van last_active
-        self.update_active_icons()
+    # ---------- Tray helpers ----------
 
-    # endregion
+    def create_tray_icon(self, number: int) -> QIcon:
+        size = 16
+        pixmap = QPixmap(size, size)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setBrush(QColor("#3f4fff"))
+        painter.setPen(Qt.GlobalColor.white)
+        painter.drawEllipse(0, 0, size - 1, size - 1)
+        font = QFont("Segoe UI", 10, QFont.Weight.Bold)
+        painter.setFont(font)
+        painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, str(number))
+        painter.end()
+        return QIcon(pixmap)
 
-    # region Helpers
+    def update_tray_icon(self):
+        if self.active_monitor in (1, 2):
+            icon = self.create_tray_icon(self.active_monitor)
+        else:
+            icon = QIcon(self.icon_off)
+        self.tray_icon.setIcon(icon)
 
-    def set_mode_combo_from_value(self, combo: QComboBox, value: str):
-        idx = combo.findData(value)
-        if idx == -1:
-            idx = 0
-        combo.setCurrentIndex(idx)
+        if self.active_monitor == 1:
+            active_name = self.name1.text()
+        elif self.active_monitor == 2:
+            active_name = self.name2.text()
+        else:
+            active_name = "Onbekend"
+        self.tray_icon.setToolTip(f"Monitor Switcher - Actief: {active_name}")
 
-    def set_icon(self, label: QLabel, active: bool):
-        if self.icon_on.isNull() or self.icon_off.isNull():
-            return
-        pix = self.icon_on if active else self.icon_off
-        label.setPixmap(
-            pix.scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    def update_tray_actions(self):
+        self.tray_action_monitor1.setText(f"Activeer {self.name1.text()}")
+        self.tray_action_monitor2.setText(f"Activeer {self.name2.text()}")
+
+    def show_from_tray(self):
+        self.show()
+        self.setWindowState(
+            self.windowState() & ~Qt.WindowState.WindowMinimized | Qt.WindowState.WindowActive
         )
+        self.raise_()
+        self.activateWindow()
+
+    def on_tray_activated(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self.show_from_tray()
+
+    # ---------- Window events ----------
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.WindowStateChange:
+            if self.isMinimized():
+                QTimer.singleShot(0, self.hide)
+        super().changeEvent(event)
+
+    # ---------- Status ----------
+
+    def update_status_labels(self):
+        if self.active_monitor == 1:
+            name = self.name1.text()
+            self.status_label.setText(f"Actieve monitor: {name} (1)")
+        elif self.active_monitor == 2:
+            name = self.name2.text()
+            self.status_label.setText(f"Actieve monitor: {name} (2)")
+        else:
+            self.status_label.setText("Actieve monitor: onbekend")
+
+        autostart_text = "aan" if self.autostart_enabled else "uit"
+        notify_text = "aan" if self.show_notifications else "uit"
+        self.status_settings_label.setText(f"Autostart: {autostart_text}   |   Meldingen: {notify_text}")
+
+    # ---------- UI-state ----------
+
+    def apply_active_monitor_state(self):
+        if self.active_monitor == 1:
+            self.label1.setPixmap(self.icon_on.scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio,
+                                                      Qt.TransformationMode.SmoothTransformation))
+            self.label2.setPixmap(self.icon_off.scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio,
+                                                       Qt.TransformationMode.SmoothTransformation))
+        elif self.active_monitor == 2:
+            self.label2.setPixmap(self.icon_on.scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio,
+                                                      Qt.TransformationMode.SmoothTransformation))
+            self.label1.setPixmap(self.icon_off.scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio,
+                                                       Qt.TransformationMode.SmoothTransformation))
+        else:
+            self.label1.setPixmap(self.icon_off.scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio,
+                                                       Qt.TransformationMode.SmoothTransformation))
+            self.label2.setPixmap(self.icon_off.scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio,
+                                                       Qt.TransformationMode.SmoothTransformation))
+
+        self.update_tray_icon()
+        self.update_status_labels()
+
+    # ---------- Logica ----------
 
     def update_buttons(self):
         self.btn1.setText(f"Activeer {self.name1.text()}")
         self.btn2.setText(f"Activeer {self.name2.text()}")
+        self.save_names()
         self.update_tray_actions()
+        self.update_tray_icon()
+        self.update_status_labels()
 
-    def update_tray_actions(self):
-        if hasattr(self, "tray_action1"):
-            self.tray_action1.setText(f"Activeer {self.name1.text()}")
-        if hasattr(self, "tray_action2"):
-            self.tray_action2.setText(f"Activeer {self.name2.text()}")
+    def _find_displayswitch(self) -> str | None:
+        """Zoek DisplaySwitch.exe op vaste locatie of via PATH."""
+        if os.path.exists(DISPLAY_SWITCH_PATH):
+            return DISPLAY_SWITCH_PATH
+        # fallback: zoek in PATH
+        alt = shutil.which("DisplaySwitch.exe")
+        return alt
 
-    def update_active_icons(self):
-        self.set_icon(self.label1, active=(self.last_active == 1))
-        self.set_icon(self.label2, active=(self.last_active == 2))
-
-    def show_window(self):
-        self.show()
-        self.raise_()
-        self.activateWindow()
-
-    def run_display_switch(self, arg: str) -> bool:
-        """
-        Voert DisplaySwitch.exe uit met het gegeven argument.
-        Geeft True terug als het lukt, False bij fout.
-        """
-        if not os.path.exists(DISPLAY_SWITCH):
-            QMessageBox.warning(
-                self,
-                "Fout",
-                f"DisplaySwitch.exe kon niet gevonden worden.\n"
-                f"Geprobeerd pad:\n{DISPLAY_SWITCH}"
-            )
-            return False
-
+    def switch_monitor(self, monitor_number):
         try:
-            subprocess.run([DISPLAY_SWITCH, arg], check=True)
-            return True
-        except subprocess.CalledProcessError as e:
-            QMessageBox.warning(
-                self,
-                "Fout",
-                f"DisplaySwitch.exe gaf een foutcode: {e.returncode}"
-            )
+            path = self._find_displayswitch()
+            if not path:
+                QMessageBox.warning(
+                    self,
+                    "Fout",
+                    "DisplaySwitch.exe is niet gevonden.\n"
+                    "Controleer of je Windows-installatie compleet is."
+                )
+                return
+
+            if monitor_number == 1:
+                args = [path, "/internal"]
+                monitor_name = self.name1.text()
+            elif monitor_number == 2:
+                args = [path, "/external"]
+                monitor_name = self.name2.text()
+            else:
+                return
+
+            result = subprocess.run(args, capture_output=True, text=True)
+
+            if result.returncode != 0:
+                QMessageBox.warning(
+                    self,
+                    "Fout",
+                    f"Windows kon de schermmodus niet wijzigen.\n"
+                    f"Foutcode: {result.returncode}"
+                )
+                return
+
+            if self.show_notifications:
+                QMessageBox.information(self, "Monitor Wissel", f"{monitor_name} is nu actief!")
+
+            self.active_monitor = monitor_number
+            self.apply_active_monitor_state()
+            self.save_names()
+
         except Exception as e:
-            QMessageBox.warning(
-                self,
-                "Fout",
-                f"Er ging iets mis bij het uitvoeren van DisplaySwitch.exe:\n{e}"
-            )
-        return False
+            QMessageBox.warning(self, "Fout", f"Er ging iets mis: {e}")
 
-    # endregion
+    # ---------- Config ----------
 
-    # region Monitor wisselen
+    def load_names(self):
+        if os.path.exists(CONFIG_FILE):
+            try:
+                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except:
+                return {}
+        return {}
 
-    def switch_monitor(self, monitor_number: int):
-        # Kies de juiste widgets en mode op basis van monitor_number
-        if monitor_number == 1:
-            name = self.name1.text()
-            mode = self.mode1.currentData()
-        else:
-            name = self.name2.text()
-            mode = self.mode2.currentData()
-
-        # Map de interne mode naar DisplaySwitch argument
-        mode_to_arg = {
-            "internal": "/internal",
-            "external": "/external",
-            "extend": "/extend",
-            "clone": "/clone",
+    def save_names(self):
+        data = {
+            "monitor1": self.name1.text(),
+            "monitor2": self.name2.text(),
+            "active_monitor": self.active_monitor,
+            "show_notifications": self.show_notifications,
         }
-        arg = mode_to_arg.get(mode, "/internal")
+        try:
+            with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+        except Exception as e:
+            print("Kon namen niet opslaan:", e)
 
-        if not self.run_display_switch(arg):
-            return  # foutmelding is al gegeven
+    def on_autostart_toggled(self, checked):
+        try:
+            set_autostart(checked)
+            self.autostart_enabled = checked
+            self.update_status_labels()
+        except Exception as e:
+            QMessageBox.warning(self, "Fout", f"Kon autostart-instelling niet wijzigen: {e}")
+            self.autostart_checkbox.blockSignals(True)
+            self.autostart_checkbox.setChecked(not checked)
+            self.autostart_checkbox.blockSignals(False)
 
-        # Succes: last_active bijwerken en iconen aanpassen
-        self.last_active = monitor_number
-        self.update_active_icons()
-        self.save_config()
-
-        QMessageBox.information(self, "Monitor wissel", f"{name} is nu actief!")
-
-    # endregion
-
-    def closeEvent(self, event):
-        """
-        Optioneel: als je liever wilt dat sluiten naar tray gaat, kun je hier:
-        event.ignore(); self.hide();
-        gebruiken. Nu sluit de app gewoon.
-        """
-        super().closeEvent(event)
+    def on_notify_toggled(self, checked):
+        self.show_notifications = checked
+        self.save_names()
+        self.update_status_labels()
 
 
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+
+    start_minimized = "--minimized" in sys.argv
+
     window = MonitorSwitcher()
-    window.show()
+
+    if not start_minimized:
+        window.show()
+
     sys.exit(app.exec())
