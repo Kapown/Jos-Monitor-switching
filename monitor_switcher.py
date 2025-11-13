@@ -135,8 +135,8 @@ class MonitorSwitcher(QWidget):
         self.autostart_enabled = is_autostart_enabled()
 
         # 🔹 Laad afbeeldingen via resource_path
-        self.icon_off = QPixmap(resource_path("monitor_off.png"))
-        self.icon_on = QPixmap(resource_path("monitor_on.png"))
+        self.icon_off = QPixmap(resource_path(os.path.join("assets", "monitor_off.png")))
+        self.icon_on = QPixmap(resource_path(os.path.join("assets", "monitor_on.png")))
 
         # Window-icoon
         if not self.icon_on.isNull():

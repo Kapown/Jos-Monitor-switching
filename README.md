@@ -48,7 +48,7 @@ Je kunt een standalone `.exe` bestand maken met PyInstaller:
 
 ```powershell
 pip install pyinstaller
-pyinstaller --onefile --windowed --add-data "monitor_on.png;." --add-data "monitor_off.png;." --icon=monitor_on.png monitor_switcher.py
+pyinstaller --onefile --windowed --add-data "assets;assets" --icon=assets/monitor_switcher.ico monitor_switcher.py
 ```
 
 De `.exe` vindt je dan in de `dist` map.
@@ -110,8 +110,10 @@ De app gebruikt Windows' ingebouwde `DisplaySwitch.exe` met deze opties:
 
 - `monitor_switcher.py` - Hoofdapplicatie
 - `requirements.txt` - Python dependencies
-- `monitor_on.png` - Icoon voor actieve monitor
-- `monitor_off.png` - Icoon voor inactieve monitor
+- `assets/` - Map met iconen en afbeeldingen
+  - `monitor_on.png` - Icoon voor actieve monitor
+  - `monitor_off.png` - Icoon voor inactieve monitor
+  - `monitor_switcher.ico` - Applicatie icoon
 - `monitor_config.json` - Configuratiebestand (automatisch aangemaakt)
 
 ## 🎯 Use Cases
